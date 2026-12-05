@@ -61,7 +61,7 @@ __all__ = [
 #: ``(major, minor)`` releases explicitly enabled for SeZM compilation after
 #: validation. This runtime allowlist is not a record of which releases happen
 #: to be installed in CI.
-SUPPORTED_COMPILE_TORCH = ((2, 11), (2, 12), (2, 13))
+SUPPORTED_COMPILE_TORCH = ((2, 10), (2, 11), (2, 12), (2, 13))
 
 #: Releases carrying the Inductor symbolic-divisibility regression repaired by
 #: :func:`patch_inductor_symbolic_divisibility`. PyTorch 2.11 evaluates the

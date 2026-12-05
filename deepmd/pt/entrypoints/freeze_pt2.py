@@ -826,7 +826,6 @@ def _export_with_comm_artifact(
         sample_inputs,
         dynamic_shapes=_build_with_comm_dynamic_shapes(sample_inputs),
         strict=False,
-        prefer_deferred_runtime_asserts_over_guards=True,
     )
     _strip_shape_assertions(exported.graph_module)
     if target_device.type != "cpu":
@@ -1052,7 +1051,6 @@ def _freeze_sezm_to_pt2(
         sample_inputs_cpu,
         dynamic_shapes=_build_dynamic_shapes(sample_inputs_cpu),
         strict=False,
-        prefer_deferred_runtime_asserts_over_guards=True,
     )
     _strip_shape_assertions(exported.graph_module)
 

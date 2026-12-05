@@ -2122,7 +2122,6 @@ def _trace_and_export_impl(
             sample_inputs,
             dynamic_shapes=dynamic_shapes,
             strict=False,
-            prefer_deferred_runtime_asserts_over_guards=True,
         )
 
         # Neutralise shape-guard assertion nodes on the dynamic edge axis.
@@ -2338,7 +2337,6 @@ def _trace_and_export_impl(
         sample_inputs,
         dynamic_shapes=dynamic_shapes,
         strict=False,
-        prefer_deferred_runtime_asserts_over_guards=True,
     )
 
     if is_spin:
