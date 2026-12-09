@@ -761,10 +761,15 @@ def _build_with_comm_dynamic_shapes(
     across its value (``border_op`` is opaque to the exported program). The
     native spin contract inserts the extended (nall) spin after ``edge_mask``,
     giving 19 positional entries against the energy contract's 18.
+
+    The upper bounds keep the generated ``min(64*nall, 192*nall)``-style size
+    guards away from int64 overflow: with an unbounded ``nall`` torch 2.10's
+    constraint solver cannot verify them and raises CONSTRAINT_VIOLATION.
+    One million extended atoms and 2^28 edges cover every realistic rank.
     """
-    nall_dim = torch.export.Dim("nall", min=1)
-    nloc_dim = torch.export.Dim("nloc", min=1)
-    nedge_dim = torch.export.Dim("nedge", min=2)
+    nall_dim = torch.export.Dim("nall", min=1, max=2**20)
+    nloc_dim = torch.export.Dim("nloc", min=1, max=2**20)
+    nedge_dim = torch.export.Dim("nedge", min=2, max=2**28)
     edge_base = (
         {1: nall_dim},  # coord: (1, nall, 3)
         {1: nloc_dim},  # atype: (1, nloc)
