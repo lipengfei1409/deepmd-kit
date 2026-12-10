@@ -22,6 +22,7 @@ from pathlib import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 from unittest import (
     mock,
@@ -39,6 +40,7 @@ from deepmd.pt.entrypoints.freeze_pt2 import (
     _make_comm_sample_inputs,
     _make_sample_inputs,
     _resolve_nframes,
+    _strip_shape_assertions,
     freeze_sezm_to_pt2,
     is_sezm_checkpoint,
 )
@@ -906,6 +908,51 @@ class TestSeZMFreezeGuards(_ClearDefaultDeviceTestCase):
             self.assertEqual(os.environ["DP_CUDA_INFER"], "1")
             self.assertEqual(os.environ["DP_CUTILE_INFER"], "0")
             self.assertEqual(os.environ["DP_CUTE_INFER"], "0")
+
+    def test_strip_shape_assertions_erases_every_deferred_form(self) -> None:
+        """Deferred shape asserts must be erased in every node form.
+
+        ``torch.fx`` registers the whole ``aten._assert_*`` family as
+        side-effectful, so FX dead-code elimination never drops them. The
+        deferred-asserts lowering changed node form across torch versions
+        (``aten._assert_scalar`` on 2.9, ``aten._assert_async[.msg]`` and the
+        metadata variants on 2.10+, bare ``torch._check`` callables in some
+        exports, and ``str(OpOverload)`` renders with or without the
+        ``torch.ops.`` prefix depending on the version): a strip pass that
+        only matches one form leaves live assertions inside the frozen AOTI
+        artifact, which fire on the C++ lower's legitimate inputs and surface
+        as a bare ``run_func_`` AOTI failure without any error message.
+        """
+        graph = torch.fx.Graph()
+        value = graph.placeholder("value")
+        targets: list[Any] = [
+            torch.ops.aten._assert_scalar.default,
+            torch.ops.aten._assert_async.msg,
+        ]
+        try:
+            targets.append(torch.ops.aten._assert_tensor_metadata.default)
+        except AttributeError:
+            pass
+        for target in targets:
+            condition = graph.call_function(
+                torch.ops.aten.scalar_tensor.default,
+                (value,),
+                {},
+            )
+            graph.call_function(target, (condition, "deferred shape assert"), {})
+        graph.call_function(torch._check, (value, "python check"), {})
+        graph.output(value)
+        module = torch.fx.GraphModule({}, graph)
+
+        _strip_shape_assertions(module)
+
+        remaining = [
+            node
+            for node in module.graph.nodes
+            if node.op == "call_function"
+            and ("_assert" in str(node.target) or "_check" in str(node.target))
+        ]
+        self.assertEqual(remaining, [])
 
     @unittest.skipIf(_SKIP_OFF_COMPILE_TORCH, _SKIP_OFF_COMPILE_TORCH_REASON)
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")

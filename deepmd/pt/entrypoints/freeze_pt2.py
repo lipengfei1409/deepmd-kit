@@ -120,6 +120,36 @@ def _model_has_message_passing(model: torch.nn.Module) -> bool:
     return False
 
 
+_DEFERRED_ASSERT_TARGET_PREFIXES = (
+    "torch.ops.aten._assert",
+    "aten._assert",
+)
+
+
+def _is_deferred_shape_assert(node: torch.fx.Node) -> bool:
+    """Whether ``node`` is a deferred shape assertion from ``torch.export``.
+
+    ``torch.export`` lowers deferred guards into different node forms per
+    version: ``aten._assert_scalar`` on torch 2.9 (guard tracing), the
+    ``aten._assert_async[.msg]`` family emitted by the torch 2.10+ runtime-
+    assertion pass (enabled by ``prefer_deferred_runtime_asserts_over_guards``),
+    and bare Python ``torch._check``/``torch._assert`` callables in some
+    exports. All forms are registered side-effectful in ``torch.fx.node`` so FX
+    dead-code elimination never removes them, and ``str(OpOverload)`` renders
+    with or without the ``torch.ops.`` prefix depending on the torch version,
+    so the matching below tolerates both spellings and never imports ops that
+    may not exist on the running torch version.
+    """
+    if node.op != "call_function":
+        return False
+    target = node.target
+    if isinstance(target, torch._ops.OpOverload):
+        return str(target).startswith(_DEFERRED_ASSERT_TARGET_PREFIXES)
+    return getattr(target, "__module__", None) == "torch" and getattr(
+        target, "__name__", ""
+    ).startswith(("_assert", "_check"))
+
+
 def _strip_shape_assertions(graph_module: torch.nn.Module) -> None:
     """Remove deferred shape assertions from SeZM export graphs.
 
@@ -127,14 +157,16 @@ def _strip_shape_assertions(graph_module: torch.nn.Module) -> None:
     independent: regular exports pass ghost coordinates through ``coord`` while
     ``atype`` remains local-only, and spin exports slice both ``nall`` and
     ``nloc`` after virtual atom expansion. ``torch.export`` may turn these valid
-    dynamic cases into deferred ``Ne(nall, nloc)`` assertions.
+    dynamic cases into deferred assertions -- ``aten._assert_scalar`` nodes on
+    torch 2.9, ``aten._assert_async[.msg]`` on torch 2.10+, or Python
+    ``torch._check`` callables -- so every form is erased. A surviving
+    assertion fires at inference time on the tensors the C++ lower legitimately
+    feeds (nall and nloc independent, comm tensors sized per rank), killing the
+    AOTI run with a bare ``run_func_`` failure that carries no error message.
     """
     graph = graph_module.graph
     for node in list(graph.nodes):
-        if (
-            node.op == "call_function"
-            and node.target is torch.ops.aten._assert_scalar.default
-        ):
+        if _is_deferred_shape_assert(node):
             graph.erase_node(node)
     graph.eliminate_dead_code()
     graph_module.recompile()
