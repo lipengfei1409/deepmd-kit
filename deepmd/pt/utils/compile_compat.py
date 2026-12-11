@@ -45,6 +45,7 @@ __all__ = [
     "check_compile_torch_version",
     "get_task_buffer_names",
     "get_task_buffer_values",
+    "is_deferred_shape_assert",
     "is_prime",
     "next_safe_prime",
     "patch_inductor_autotune_benchmark_tolerance",
@@ -377,6 +378,39 @@ def trace_pad_dim(t: torch.Tensor, dim: int, target: int) -> torch.Tensor:
     last = t[tuple(sl)]
     repeats = target - cur
     return torch.cat([t, *([last] * repeats)], dim=dim)
+
+
+#: Deferred shape-assertion node targets, as rendered by ``str(node.target)``.
+#: ``torch.export`` lowers deferred guards into ``aten._assert_scalar`` on
+#: torch 2.9, the ``aten._assert_async[.msg]`` family on torch 2.10+ (the
+#: runtime-assertion pass enabled by ``prefer_deferred_runtime_asserts_over_guards``),
+#: and bare Python ``torch._check``/``torch._assert`` callables in some
+#: exports. ``str(OpOverload)`` renders with or without the ``torch.ops.``
+#: prefix depending on the torch version, so both spellings are accepted.
+_DEFERRED_ASSERT_TARGET_PREFIXES = (
+    "torch.ops.aten._assert",
+    "aten._assert",
+)
+
+
+def is_deferred_shape_assert(node: torch.fx.Node) -> bool:
+    """Whether an FX ``call_function`` node is a deferred shape assertion.
+
+    Every assert form ``torch.export`` emits for deferred guards must be
+    recognised here: all of them are registered side-effectful in
+    ``torch.fx.node``, so FX dead-code elimination never removes them, and a
+    matcher that recognises only one form ships live assertions inside the
+    compiled artifact. Matching by name prefix (never by object identity)
+    avoids importing ops that may not exist on the running torch version.
+    """
+    if node.op != "call_function":
+        return False
+    target = node.target
+    if isinstance(target, torch._ops.OpOverload):
+        return str(target).startswith(_DEFERRED_ASSERT_TARGET_PREFIXES)
+    return getattr(target, "__module__", None) == "torch" and getattr(
+        target, "__name__", ""
+    ).startswith(("_assert", "_check"))
 
 
 def traced_output_keys(traced: torch.fx.GraphModule) -> list[str]:

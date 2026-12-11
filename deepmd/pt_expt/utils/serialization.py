@@ -27,6 +27,7 @@ from deepmd.dpmodel.utils.serialization import (
     traverse_model_dict,
 )
 from deepmd.pt.utils.compile_compat import (
+    is_deferred_shape_assert,
     traced_output_keys,
 )
 from deepmd.pt_expt.model.graph_lower import (
@@ -75,12 +76,15 @@ def _strip_shape_assertions(graph_module: torch.nn.Module) -> None:
     """Neutralise deferred shape-guard assertion nodes in an exported graph.
 
     ``torch.export`` (with ``prefer_deferred_runtime_asserts_over_guards=True``)
-    inserts ``aten._assert_scalar`` nodes for symbolic-shape relationships
-    discovered during tracing.  The assertion messages use opaque symbolic names
-    (e.g. ``Ne(s22, s96)``), so filtering by message content is not reliable; we
-    replace each assertion's condition with ``True`` rather than erasing the node
-    (erasing can disturb the FX graph and yield NaN gradients on some torch
-    versions).
+    inserts deferred assertion nodes for symbolic-shape relationships
+    discovered during tracing: ``aten._assert_scalar`` on torch 2.9, the
+    ``aten._assert_async[.msg]`` family and bare Python ``torch._check``
+    callables on torch 2.10+ (see
+    :func:`deepmd.pt.utils.compile_compat.is_deferred_shape_assert`).  The
+    assertion messages use opaque symbolic names (e.g. ``Ne(s22, s96)``), so
+    filtering by message content is not reliable; we replace each assertion's
+    condition with ``True`` rather than erasing the node (erasing can disturb
+    the FX graph and yield NaN gradients on some torch versions).
 
     Called from two export paths in ``_trace_and_export``:
 
@@ -98,11 +102,8 @@ def _strip_shape_assertions(graph_module: torch.nn.Module) -> None:
     """
     graph = graph_module.graph
     for node in list(graph.nodes):
-        if (
-            node.op == "call_function"
-            and node.target is torch.ops.aten._assert_scalar.default
-        ):
-            node.args = (True, node.args[1])
+        if is_deferred_shape_assert(node):
+            node.args = (True, *node.args[1:])
     graph_module.recompile()
 
 
