@@ -9,10 +9,34 @@
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #if defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM)
 #include "device.h"
 #endif
+
+namespace {
+bool comm_debug_enabled() {
+  const char* value = std::getenv("DP_COMM_DEBUG");
+  return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+// Log each planned swap, including self copies and zero counts.
+void log_border_swap(const char* phase,
+                     int rank,
+                     int swap,
+                     int send_to,
+                     int nsend,
+                     int recv_from,
+                     int nrecv) {
+  std::fprintf(stderr,
+               "[DP_COMM] %s rank=%d swap=%d send=%d->%d nsend=%d "
+               "recv=%d->%d nrecv=%d\n",
+               phase, rank, swap, rank, send_to, nsend, recv_from, rank, nrecv);
+}
+}  // namespace
 
 #ifdef USE_MPI
 template <typename T>
@@ -82,12 +106,13 @@ class Border : public torch::autograd::Function<Border> {
     int nghost = nghost_tensor.item<int>();
     int ntotal = nlocal + nghost;
     torch::Tensor recv_g1_tensor = g1;
+    const bool debug_comm = comm_debug_enabled();
+    int me = 0;
 
 #ifdef USE_MPI
     int mpi_init = 0;
     MPI_Initialized(&mpi_init);
     int cuda_aware = 0;
-    int me = 0;
     MPI_Comm world;
     int world_size = 0;
     if (mpi_init) {
@@ -121,6 +146,10 @@ class Border : public torch::autograd::Function<Border> {
     for (int iswap = 0; iswap < nswap; ++iswap) {
       int nrecv = recvnum[iswap];
       int nsend = sendnum[iswap];
+      if (debug_comm) {
+        log_border_swap("forward", me, iswap, sendproc[iswap], nsend,
+                        recvproc[iswap], nrecv);
+      }
       torch::Tensor isendlist;
       torch::Tensor send_g1_tensor;
       FPTYPE* send_g1;
@@ -257,12 +286,13 @@ class Border : public torch::autograd::Function<Border> {
                                   const torch::Tensor& nlocal_tensor,
                                   const torch::Tensor& nghost_tensor) {
     torch::Tensor d_local_g1_tensor = grad_g1.contiguous();
+    const bool debug_comm = comm_debug_enabled();
+    int me = 0;
 #ifdef USE_MPI
     int mpi_init = 0;
     MPI_Initialized(&mpi_init);
     int world_size = 0;
     int cuda_aware = 0;
-    int me = 0;
     MPI_Comm world;
     if (mpi_init) {
       unpack_communicator(communicator_tensor, world);
@@ -322,6 +352,10 @@ class Border : public torch::autograd::Function<Border> {
     for (int iswap = nswap - 1; iswap >= 0; --iswap) {
       int nrecv = recvnum[iswap];
       int nsend = sendnum[iswap];
+      if (debug_comm) {
+        log_border_swap("backward", me, iswap, sendproc[iswap], nsend,
+                        recvproc[iswap], nrecv);
+      }
 
       torch::Tensor irecvlist;
       if (nrecv) {
