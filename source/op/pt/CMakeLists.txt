@@ -191,6 +191,11 @@ if(USE_CUDA_TOOLKIT AND DEEPMD_TORCH_HAS_CUDA)
     dpa4/wigner_dense.cu)
 endif()
 
+if(USE_DUSHMEM)
+  enable_language(HIP)
+  list(APPEND OP_SRC dcu/dushmem_border.hip)
+endif()
+
 add_library(deepmd_op_pt MODULE ${OP_SRC})
 # link: libdeepmd libtorch
 target_link_libraries(deepmd_op_pt PRIVATE ${TORCH_LIBRARIES})
@@ -244,7 +249,11 @@ else()
   set_target_properties(deepmd_op_pt PROPERTIES INSTALL_RPATH "$ORIGIN")
 endif()
 
-find_package(MPI)
+if(USE_DUSHMEM)
+  find_package(MPI REQUIRED COMPONENTS CXX)
+else()
+  find_package(MPI)
+endif()
 if(MPI_FOUND)
   include(CheckCXXSymbolExists)
   set(CMAKE_REQUIRED_INCLUDES ${MPI_CXX_INCLUDE_DIRS})
@@ -258,6 +267,41 @@ if(MPI_FOUND)
   endif()
   target_link_libraries(deepmd_op_pt PRIVATE MPI::MPI_CXX)
   target_compile_definitions(deepmd_op_pt PRIVATE USE_MPI)
+endif()
+if(USE_DUSHMEM)
+  set(DUSHMEM_ROOT "$ENV{DUSHMEM_ROOT}" CACHE PATH "DUSHMEM SDK prefix")
+  find_path(DUSHMEM_INCLUDE_DIR NAMES dushmemx.h
+            HINTS "${DUSHMEM_ROOT}/include" REQUIRED)
+  if(NOT EXISTS "${DUSHMEM_INCLUDE_DIR}/dushmem.h")
+    message(FATAL_ERROR "Missing ${DUSHMEM_INCLUDE_DIR}/dushmem.h")
+  endif()
+  find_library(DUSHMEM_HOST_LIBRARY NAMES dushmem_host
+               HINTS "${DUSHMEM_ROOT}/lib" "${DUSHMEM_ROOT}/lib64" REQUIRED)
+  find_library(DUSHMEM_DEVICE_LIBRARY NAMES dushmem_device
+               HINTS "${DUSHMEM_ROOT}/lib" "${DUSHMEM_ROOT}/lib64" REQUIRED)
+  # Device calls in the HIP kernels must be resolved against the SDK archive
+  # by the HIP linker, even though the rest of this module is C++.
+  set_target_properties(deepmd_op_pt PROPERTIES LINKER_LANGUAGE HIP
+                                                HIP_STANDARD 17
+                                                HIP_STANDARD_REQUIRED ON)
+  target_include_directories(deepmd_op_pt PRIVATE ${DUSHMEM_INCLUDE_DIR}
+                                                 ${MPI_CXX_INCLUDE_DIRS})
+  target_compile_definitions(
+    deepmd_op_pt PRIVATE USE_DUSHMEM USE_ROCM
+    "$<$<COMPILE_LANGUAGE:HIP>:HIP_ENABLE_WARP_SYNC_BUILTINS;_GLIBCXX_USE_CXX11_ABI=${OP_CXX_ABI_PT}>")
+  set(DUSHMEM_CODE_OBJECT_VERSION "$ENV{DUSHMEM_CODE_OBJECT_VERSION}" CACHE STRING
+      "HIP code object version for legacy DUSHMEM archives (empty uses compiler default)")
+  set(dushmem_flags -fgpu-rdc)
+  if(DUSHMEM_CODE_OBJECT_VERSION)
+    list(APPEND dushmem_flags "-mcode-object-version=${DUSHMEM_CODE_OBJECT_VERSION}")
+  endif()
+  target_compile_options(deepmd_op_pt PRIVATE
+                         "$<$<COMPILE_LANGUAGE:HIP>:${dushmem_flags}>")
+  target_link_options(deepmd_op_pt PRIVATE --hip-link ${dushmem_flags})
+  target_link_libraries(deepmd_op_pt PRIVATE ${DUSHMEM_HOST_LIBRARY}
+                                              ${DUSHMEM_DEVICE_LIBRARY})
+  get_filename_component(dushmem_libdir "${DUSHMEM_HOST_LIBRARY}" DIRECTORY)
+  set_property(TARGET deepmd_op_pt APPEND PROPERTY INSTALL_RPATH "${dushmem_libdir}")
 endif()
 if(CMAKE_TESTING_ENABLED)
   target_link_libraries(deepmd_op_pt PRIVATE coverage_config)

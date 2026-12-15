@@ -17,6 +17,13 @@
 #include "device.h"
 #endif
 
+#ifdef USE_DUSHMEM
+#include <c10/core/DeviceGuard.h>
+#include <c10/hip/HIPStream.h>
+
+#include "dcu/dushmem_border.h"
+#endif
+
 namespace {
 bool comm_debug_enabled() {
   const char* value = std::getenv("DP_COMM_DEBUG");
@@ -113,7 +120,7 @@ class Border : public torch::autograd::Function<Border> {
     int mpi_init = 0;
     MPI_Initialized(&mpi_init);
     int cuda_aware = 0;
-    MPI_Comm world;
+    MPI_Comm world = MPI_COMM_NULL;
     int world_size = 0;
     if (mpi_init) {
       unpack_communicator(communicator_tensor, world);
@@ -123,7 +130,17 @@ class Border : public torch::autograd::Function<Border> {
     MPI_Datatype mpi_type = get_mpi_type<FPTYPE>();
     MPI_Request request;
 #if defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM)
-    if (world_size >= 1) {
+    bool use_dushmem = false;
+#ifdef USE_DUSHMEM
+    const c10::DeviceGuard guard(g1.device());
+    deepmd::dcu::BorderExchange border(
+        world, world_size, me, g1.get_device(),
+        g1.is_cuda() ? c10::hip::getCurrentHIPStream().stream() : nullptr,
+        {nswap, sendproc, recvproc, sendnum, recvnum,
+         tensor_size * sizeof(FPTYPE), false});
+    use_dushmem = border.active();
+#endif
+    if (world_size >= 1 && !use_dushmem) {
 #ifndef NO_CUDA_AWARE
       cuda_aware = MPIX_Query_cuda_support();
 #endif
@@ -152,7 +169,7 @@ class Border : public torch::autograd::Function<Border> {
       }
       torch::Tensor isendlist;
       torch::Tensor send_g1_tensor;
-      FPTYPE* send_g1;
+      FPTYPE* send_g1 = nullptr;
       if (nsend != 0) {
         isendlist = torch::from_blob(sendlist[iswap], {nsend}, int32_options)
                         .to(recv_g1_tensor.device());
@@ -160,7 +177,12 @@ class Border : public torch::autograd::Function<Border> {
         send_g1 = send_g1_tensor.data_ptr<FPTYPE>();
       }
 #ifdef USE_MPI
-      if (sendproc[iswap] != me) {
+#ifdef USE_DUSHMEM
+      if (border.active()) {
+        border.exchange(iswap, send_g1, recv_g1);
+      } else
+#endif
+          if (sendproc[iswap] != me) {
         if (nrecv) {
           MPI_Irecv(recv_g1, nrecv * tensor_size, mpi_type, recvproc[iswap], 0,
                     world, &request);
@@ -210,6 +232,12 @@ class Border : public torch::autograd::Function<Border> {
       recv_g1 += nrecv * tensor_size;
     }
 #ifdef USE_MPI
+#ifdef USE_DUSHMEM
+    if (border.active()) {
+      border.finish();
+      return {g1};
+    }
+#endif
     // Drain pending eager-send ACKs before returning.  In the
     // asymmetric ghost-exchange pattern (one rank only Sends, the
     // other only Irecvs at a given swap — e.g. an empty subdomain
@@ -288,12 +316,20 @@ class Border : public torch::autograd::Function<Border> {
     torch::Tensor d_local_g1_tensor = grad_g1.contiguous();
     const bool debug_comm = comm_debug_enabled();
     int me = 0;
+    int** recvlist = reinterpret_cast<int**>(sendlist_tensor.data_ptr());
+    // Reverse both peers and counts before selecting the transport.
+    int* recvproc = sendproc_tensor.data_ptr<int>();
+    int* sendproc = recvproc_tensor.data_ptr<int>();
+    int* recvnum = sendnum_tensor.data_ptr<int>();
+    int* sendnum = recvnum_tensor.data_ptr<int>();
+    int tensor_size = d_local_g1_tensor.size(1);
+    int nswap = sendproc_tensor.size(0);
 #ifdef USE_MPI
     int mpi_init = 0;
     MPI_Initialized(&mpi_init);
     int world_size = 0;
     int cuda_aware = 0;
-    MPI_Comm world;
+    MPI_Comm world = MPI_COMM_NULL;
     if (mpi_init) {
       unpack_communicator(communicator_tensor, world);
       MPI_Comm_rank(world, &me);
@@ -302,7 +338,17 @@ class Border : public torch::autograd::Function<Border> {
     MPI_Datatype mpi_type = get_mpi_type<FPTYPE>();
     MPI_Request request;
 #if defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM)
-    if (world_size >= 1) {
+    bool use_dushmem = false;
+#ifdef USE_DUSHMEM
+    const c10::DeviceGuard guard(grad_g1.device());
+    deepmd::dcu::BorderExchange border(
+        world, world_size, me, grad_g1.get_device(),
+        grad_g1.is_cuda() ? c10::hip::getCurrentHIPStream().stream() : nullptr,
+        {nswap, sendproc, recvproc, sendnum, recvnum,
+         tensor_size * sizeof(FPTYPE), true});
+    use_dushmem = border.active();
+#endif
+    if (world_size >= 1 && !use_dushmem) {
 #ifndef NO_CUDA_AWARE
       cuda_aware = MPIX_Query_cuda_support();
 #endif
@@ -318,16 +364,7 @@ class Border : public torch::autograd::Function<Border> {
     }
 #endif
 #endif
-    int** recvlist = reinterpret_cast<int**>(sendlist_tensor.data_ptr());
-    // swap send and recv here
-    int* recvproc = sendproc_tensor.data_ptr<int>();
-    int* sendproc = recvproc_tensor.data_ptr<int>();
-    int* recvnum = sendnum_tensor.data_ptr<int>();
-    int* sendnum = recvnum_tensor.data_ptr<int>();
-
     FPTYPE* local_g1 = d_local_g1_tensor.data_ptr<FPTYPE>();
-    int tensor_size = d_local_g1_tensor.size(1);
-    int nswap = sendproc_tensor.size(0);
 
     int nlocal = nlocal_tensor.item<int>();
     int nghost = nghost_tensor.item<int>();
@@ -366,7 +403,12 @@ class Border : public torch::autograd::Function<Border> {
         send_g1 -= nsend * tensor_size;
       }
 #ifdef USE_MPI
-      if (sendproc[iswap] != me) {
+#ifdef USE_DUSHMEM
+      if (border.active()) {
+        border.exchange(iswap, send_g1, recv_g1);
+      } else
+#endif
+          if (sendproc[iswap] != me) {
         if (nrecv) {
           MPI_Irecv(recv_g1, nrecv * tensor_size, mpi_type, recvproc[iswap], 0,
                     world, &request);
@@ -435,6 +477,12 @@ class Border : public torch::autograd::Function<Border> {
       d_local_g1_tensor.slice(0, nlocal, ntotal).zero_();
     }
 #ifdef USE_MPI
+#ifdef USE_DUSHMEM
+    if (border.active()) {
+      border.finish();
+      return d_local_g1_tensor;
+    }
+#endif
     // Drain pending eager-send ACKs before returning — see forward_t
     // for the full rationale.  Backward has the same asymmetric
     // Send/Irecv pattern (now in the reverse direction) and the same

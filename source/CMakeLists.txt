@@ -20,6 +20,14 @@ option(ALLOW_NO_BACKEND
 set(DEEPMD_C_ROOT
     ""
     CACHE PATH "Path to imported DeePMD-kit C library")
+option(USE_DUSHMEM "Exchange PyTorch border features on DCUs with DUSHMEM"
+       "$ENV{USE_DUSHMEM}")
+if(USE_DUSHMEM AND (NOT ENABLE_PYTORCH OR NOT USE_ROCM_TOOLKIT OR DEEPMD_C_ROOT))
+  message(
+    FATAL_ERROR
+      "USE_DUSHMEM requires ENABLE_PYTORCH=ON, USE_ROCM_TOOLKIT=ON and a source build"
+  )
+endif()
 
 if(NOT DEFINED CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 11)
